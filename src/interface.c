@@ -49,7 +49,9 @@ static unsigned int sizeof_device_field[device_field_count] = {
 };
 
 static unsigned int sizeof_process_field[process_field_count] = {
-    [process_pid] = 7,       [process_user] = 4,          [process_gpu_id] = 3,   [process_type] = 8,
+    // process_gpu_id is 8 chars wide so a label like "spark-2:0" or "pgx:0" fits
+    // when the GPU comes from a remote node (multi-node aggregation feature).
+    [process_pid] = 7,       [process_user] = 4,          [process_gpu_id] = 8,   [process_type] = 8,
     [process_gpu_rate] = 4,  [process_enc_rate] = 4,      [process_dec_rate] = 4,
     [process_memory] = 14, // 9 for mem 5 for %
     [process_cpu_usage] = 6, [process_cpu_mem_usage] = 9, [process_command] = 0,
@@ -219,6 +221,7 @@ static void alloc_process_with_option(struct nvtop_interface *interface, unsigne
   }
   interface->process.selected_row = 0;
   interface->process.selected_pid = -1;
+  interface->process.selected_node_label[0] = '\0';
   interface->process.offset_column = 0;
   interface->process.offset = 0;
 
@@ -664,16 +667,37 @@ static void draw_devices(struct list_head *devices, struct nvtop_interface *inte
   list_for_each_entry(device, devices, list) {
     struct device_window *dev = &interface->devices_win[dev_id];
 
-    wcolor_set(dev->name_win, cyan_color, NULL);
-    mvwprintw(dev->name_win, 0, 0, "Device %-2u", dev_id);
-    wstandend(dev->name_win);
-    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name)) {
-      wprintw(dev->name_win, "[%s]", device->static_info.device_name);
-      wnoutrefresh(dev->name_win);
+    // Stale banner takes priority over the normal device name when a remote
+    // device's data is older than `stale_threshold_ns`. We OVERWRITE the name
+    // line entirely so visibility is guaranteed even though name_win is only
+    // 11 cols wide — overflow into adjacent windows would get clobbered by
+    // their own refresh.
+    const uint64_t stale_threshold_ns = 300ull * 1000000ull; // 300 ms = 3× default 100 ms cadence
+    bool is_stale = device->node_label[0] &&
+                    GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, remote_age_ns) &&
+                    device->dynamic_info.remote_age_ns > stale_threshold_ns;
+
+    werase(dev->name_win);
+    if (is_stale) {
+      double age_s = device->dynamic_info.remote_age_ns / 1e9;
+      wcolor_set(dev->name_win, red_color, NULL);
+      mvwprintw(dev->name_win, 0, 0, "[%s] STALE %.1fs", device->node_label, age_s);
+      wstandend(dev->name_win);
     } else {
-      wprintw(dev->name_win, "[N/A]");
-      wnoutrefresh(dev->name_win);
+      wcolor_set(dev->name_win, cyan_color, NULL);
+      if (device->node_label[0]) {
+        mvwprintw(dev->name_win, 0, 0, "[%s] Device %-2u", device->node_label, dev_id);
+      } else {
+        mvwprintw(dev->name_win, 0, 0, "Device %-2u", dev_id);
+      }
+      wstandend(dev->name_win);
+      if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name)) {
+        wprintw(dev->name_win, "[%s]", device->static_info.device_name);
+      } else {
+        wprintw(dev->name_win, "[N/A]");
+      }
     }
+    wnoutrefresh(dev->name_win);
     bool display_encode = false;
     bool display_decode = false;
     encode_decode_show_select(dev, GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate),
@@ -911,6 +935,9 @@ typedef struct {
   unsigned processes_count;
   struct gpuid_and_process {
     unsigned gpu_id;
+    // Borrowed pointer into the device's node_label[]. Stable for the
+    // lifetime of the gpu_info, so safe to keep without copying.
+    const char *node_label;
     struct gpu_process *process;
   } *processes;
 } all_processes;
@@ -938,6 +965,7 @@ static all_processes all_processes_array(struct list_head *devices) {
   list_for_each_entry(device, devices, list) {
     for (unsigned int j = 0; j < device->processes_count; ++j) {
       merged_devices_processes.processes[offset].gpu_id = dev_id;
+      merged_devices_processes.processes[offset].node_label = device->node_label[0] ? device->node_label : NULL;
       merged_devices_processes.processes[offset++].process = &device->processes[j];
     }
 
@@ -950,7 +978,13 @@ static all_processes all_processes_array(struct list_head *devices) {
 static int compare_pid_desc(const void *pp1, const void *pp2) {
   const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
   const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  return p1->process->pid >= p2->process->pid ? -1 : 1;
+  if (p1->process->pid != p2->process->pid)
+    return p1->process->pid > p2->process->pid ? -1 : 1;
+  // PID tie-breaker: keep colliding PIDs from different nodes deterministically
+  // adjacent in the list rather than allowing them to swap on every refresh.
+  const char *l1 = p1->node_label ? p1->node_label : "";
+  const char *l2 = p2->node_label ? p2->node_label : "";
+  return -strcmp(l1, l2);
 }
 
 static int compare_pid_asc(const void *pp1, const void *pp2) { return compare_pid_desc(pp2, pp1); }
@@ -1285,9 +1319,17 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
     }
 
     if (process_is_field_displayed(process_gpu_id, fields_to_display)) {
-      size_t size = snprintf(guid_str, sizeof_process_field[process_gpu_id] + 1, "%u", processes[i].gpu_id);
+      size_t size;
+      if (processes[i].node_label) {
+        // Remote device: render "<label>:<idx>" so users can tell at a glance
+        // which physical node a row belongs to. Long labels truncate.
+        size = snprintf(guid_str, sizeof_process_field[process_gpu_id] + 1, "%s:%u", processes[i].node_label,
+                        processes[i].gpu_id);
+      } else {
+        size = snprintf(guid_str, sizeof_process_field[process_gpu_id] + 1, "%u", processes[i].gpu_id);
+      }
       if (size >= sizeof_process_field[process_gpu_id] + 1)
-        pid_str[sizeof_process_field[process_gpu_id]] = '\0';
+        guid_str[sizeof_process_field[process_gpu_id]] = '\0';
       printed += snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
                           sizeof_process_field[process_gpu_id], guid_str);
     }
@@ -1442,9 +1484,17 @@ static void draw_processes(struct list_head *devices, struct nvtop_interface *in
     if (interface->process.selected_row >= all_procs.processes_count)
       interface->process.selected_row = all_procs.processes_count - 1;
     interface->process.selected_pid = all_procs.processes[interface->process.selected_row].process->pid;
+    const char *label = all_procs.processes[interface->process.selected_row].node_label;
+    if (label) {
+      strncpy(interface->process.selected_node_label, label, NODE_LABEL_LEN - 1);
+      interface->process.selected_node_label[NODE_LABEL_LEN - 1] = '\0';
+    } else {
+      interface->process.selected_node_label[0] = '\0';
+    }
   } else {
     interface->process.selected_row = 0;
     interface->process.selected_pid = -1;
+    interface->process.selected_node_label[0] = '\0';
   }
 
   unsigned largest_username = 4;
@@ -1677,7 +1727,17 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
   struct gpu_info *device;
   unsigned dev_id = 0;
 
+  // Stale-tick gap detection for remote devices: if the most recent snapshot
+  // is older than one local tick, we don't have a fresh sample for this tick
+  // and should push a gap marker instead of a duplicate value. Threshold is
+  // ~150 ms (allows for some jitter) when running at the default 100 ms cadence.
+  const uint64_t one_tick_ns = 150ull * 1000000ull;
+
   list_for_each_entry(device, devices, list) {
+    bool sample_present = true;
+    if (device->node_label[0] && GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, remote_age_ns)) {
+      sample_present = device->dynamic_info.remote_age_ns <= one_tick_ns;
+    }
     unsigned data_index = 0;
     for (enum plot_information info = plot_gpu_rate; info < plot_information_count; ++info) {
       if (plot_isset_draw_info(info, interface->options.gpu_specific_opts[dev_id].to_draw)) {
@@ -1739,7 +1799,14 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
         case plot_information_count:
           break;
         }
-        interface_ring_buffer_push(&interface->saved_data_ring, dev_id, data_index, data_val);
+        if (sample_present) {
+          interface_ring_buffer_push(&interface->saved_data_ring, dev_id, data_index, data_val);
+        } else {
+          // Push a gap so plot.c renders a literal hole instead of repeating
+          // the last value. Time-aligns with local plots since both branches
+          // push exactly once per tick.
+          interface_ring_buffer_push_gap(&interface->saved_data_ring, dev_id, data_index);
+        }
         data_index++;
       }
     }
@@ -1808,17 +1875,22 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
         case plot_information_count:
           break;
         }
-        // Copy the data
+        // Copy the data. When a slot's validity bit is 0 we write NaN so
+        // plot.c can render an explicit gap (no bar/dot/line at that x).
         unsigned data_in_ring = interface_ring_buffer_data_stored(&interface->saved_data_ring, dev_id, data_ring_index);
         if (interface->options.plot_left_to_right) {
           for (unsigned j = 0; j < data_in_ring && j < max_data_to_copy; ++j) {
-            data_split[j][in_processing] =
-                interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index, data_in_ring - j - 1);
+            unsigned src_idx = data_in_ring - j - 1;
+            unsigned val = interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index, src_idx);
+            uint8_t v = interface_ring_buffer_get_valid(&interface->saved_data_ring, dev_id, data_ring_index, src_idx);
+            data_split[j][in_processing] = v ? (double)val : NAN;
           }
         } else {
           for (unsigned j = 0; j < data_in_ring && j < max_data_to_copy; ++j) {
-            data_split[max_data_to_copy - j - 1][in_processing] =
-                interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index, data_in_ring - j - 1);
+            unsigned src_idx = data_in_ring - j - 1;
+            unsigned val = interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index, src_idx);
+            uint8_t v = interface_ring_buffer_get_valid(&interface->saved_data_ring, dev_id, data_ring_index, src_idx);
+            data_split[max_data_to_copy - j - 1][in_processing] = v ? (double)val : NAN;
           }
         }
         data_ring_index++;
@@ -1917,10 +1989,18 @@ void interface_key(int keyId, struct nvtop_interface *interface) {
   case KEY_F(9):
     if (process_field_displayed_count(interface->options.process_fields_displayed) > 0 &&
         interface->process.option_window.state == nvtop_option_state_hidden) {
-      interface->process.option_window.state = nvtop_option_state_kill;
-      interface->process.option_window.selected_row = 0;
-      interface->process.option_window.last_key_was_number = false;
-      interface->process.option_window.input_number = 0;
+      // Multi-node aggregation: refuse to send a kill signal to a PID that
+      // belongs to a remote node. Calling kill(remote_pid, sig) here would
+      // target an unrelated *local* process with that PID. Future work:
+      // tunnel the kill back through SSH with an explicit confirmation.
+      if (interface->process.selected_node_label[0] != '\0') {
+        beep();
+      } else {
+        interface->process.option_window.state = nvtop_option_state_kill;
+        interface->process.option_window.selected_row = 0;
+        interface->process.option_window.last_key_was_number = false;
+        interface->process.option_window.input_number = 0;
+      }
     }
     break;
   case KEY_F(6):

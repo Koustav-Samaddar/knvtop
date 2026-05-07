@@ -47,6 +47,10 @@ static void *nvtop_reallocarray__(void *ptr, size_t nmemb, size_t size) {
 
 #define MAX_LINES_PER_PLOT 4
 
+// Maximum length (including NUL) of a remote-node label such as "pgx" or "spark-2".
+// Used by the multi-node aggregation feature to tag GPUs that come from a remote agent.
+#define NODE_LABEL_LEN 32
+
 // Helper macro to stringify an integer
 #define QUOTE(x) #x
 #define EXPAND_AND_QUOTE(x) QUOTE(x)

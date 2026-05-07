@@ -19,7 +19,9 @@
  *
  */
 
+#include "nvtop/agent.h"
 #include "nvtop/extract_gpuinfo.h"
+#include "nvtop/extract_gpuinfo_remote.h"
 #include "nvtop/info_messages.h"
 #include "nvtop/interface.h"
 #include "nvtop/interface_common.h"
@@ -76,9 +78,21 @@ static const char helpstring[] = "Available options:\n"
                                  "  -h --help         : Print help and exit\n"
                                  "  -s --snapshot     : Output the current gpu stats without ncurses"
                                  "(useful for scripting)\n"
-                                 "  -l --loop         : Output the current gpu stats without ncurses in a loop\n";
+                                 "  -l --loop         : Output the current gpu stats without ncurses in a loop\n"
+                                 "  --agent           : Emit NDJSON snapshots on stdout (used by --remote over SSH)\n"
+                                 "  --label LABEL     : Node label embedded in agent snapshots (default: hostname)\n"
+                                 "  --remote SPEC     : Aggregate stats from a remote node. SPEC is "
+                                 "LABEL or LABEL=SSH-TARGET. Repeatable.\n";
 
 static const char versionString[] = "nvtop version " NVTOP_VERSION_STRING;
+
+// Long-only options (no short equivalent); using values >= 256 keeps them out of
+// the short-option space so getopt_long routes them via the long-option path.
+enum {
+  OPT_AGENT = 1000,
+  OPT_LABEL = 1001,
+  OPT_REMOTE = 1002,
+};
 
 static const struct option long_opts[] = {
     {.name = "delay", .has_arg = required_argument, .flag = NULL, .val = 'd'},
@@ -95,6 +109,9 @@ static const struct option long_opts[] = {
     {.name = "reverse-abs", .has_arg = no_argument, .flag = NULL, .val = 'r'},
     {.name = "snapshot", .has_arg = no_argument, .flag = NULL, .val = 's'},
     {.name = "loop", .has_arg = no_argument, .flag = NULL, .val = 'l'},
+    {.name = "agent", .has_arg = no_argument, .flag = NULL, .val = OPT_AGENT},
+    {.name = "label", .has_arg = required_argument, .flag = NULL, .val = OPT_LABEL},
+    {.name = "remote", .has_arg = required_argument, .flag = NULL, .val = OPT_REMOTE},
     {0, 0, 0, 0},
 };
 
@@ -115,6 +132,8 @@ int main(int argc, char **argv) {
   bool show_gpu_info_bar = false;
   bool show_snapshot = false;
   bool loop_snapshot = false;
+  bool agent_mode = false;
+  const char *agent_label = NULL;
   double encode_decode_hide_time = -1.;
   char *custom_config_file_path = NULL;
   while (true) {
@@ -181,6 +200,39 @@ int main(int argc, char **argv) {
     case 'l':
       loop_snapshot = true;
       break;
+    case OPT_AGENT:
+      agent_mode = true;
+      break;
+    case OPT_LABEL:
+      agent_label = optarg;
+      break;
+    case OPT_REMOTE: {
+      // Accept "LABEL" (ssh target = label) or "LABEL=ssh-target".
+      const char *eq = strchr(optarg, '=');
+      char label[NODE_LABEL_LEN];
+      const char *target;
+      if (eq) {
+        size_t llen = (size_t)(eq - optarg);
+        if (llen == 0 || llen >= NODE_LABEL_LEN) {
+          fprintf(stderr, "Error: --remote label must be 1..%d chars\n", NODE_LABEL_LEN - 1);
+          exit(EXIT_FAILURE);
+        }
+        memcpy(label, optarg, llen);
+        label[llen] = '\0';
+        target = eq + 1;
+      } else {
+        if (strlen(optarg) >= NODE_LABEL_LEN) {
+          fprintf(stderr, "Error: --remote label must be 1..%d chars\n", NODE_LABEL_LEN - 1);
+          exit(EXIT_FAILURE);
+        }
+        strcpy(label, optarg);
+        target = optarg;
+      }
+      if (!remote_register_node(label, target)) {
+        fprintf(stderr, "Error: failed to register remote node '%s'\n", label);
+        exit(EXIT_FAILURE);
+      }
+    } break;
     case ':':
     case '?':
       switch (optopt) {
@@ -231,6 +283,13 @@ int main(int argc, char **argv) {
   if (allDevCount == 0) {
     fprintf(stdout, "No GPU to monitor.\n");
     return EXIT_SUCCESS;
+  }
+
+  if (agent_mode) {
+    int interval_ms = update_interval_option_set ? update_interval_option : 100;
+    int rc = run_agent_mode(&monitoredGpus, interval_ms, agent_label);
+    gpuinfo_shutdown_info_extraction(&monitoredGpus);
+    return rc;
   }
 
   if (show_snapshot || loop_snapshot) {

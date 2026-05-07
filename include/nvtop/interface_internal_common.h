@@ -97,6 +97,10 @@ struct process_window {
   WINDOW *process_with_option_win;
   unsigned selected_row;
   pid_t selected_pid;
+  // Multi-node aggregation: empty string ⇒ selected process is local. Non-empty
+  // ⇒ remote node label. Used by F9 (kill) to refuse remote PIDs — calling
+  // kill(remote_pid, sig) locally would target an unrelated local process.
+  char selected_node_label[NODE_LABEL_LEN];
   struct option_window option_window;
 };
 

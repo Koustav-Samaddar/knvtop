@@ -124,6 +124,11 @@ bool gpuinfo_fix_dynamic_info_from_process_info(struct list_head *devices) {
   struct gpu_info *device;
 
   list_for_each_entry(device, devices, list) {
+    // Skip remote devices: their dynamic_info already had this fix-up applied
+    // on the agent side; running the aggregation again here would double-count
+    // when the agent's dynamic_info already contains aggregated values.
+    if (device->node_label[0] != '\0')
+      continue;
 
     struct gpuinfo_dynamic_info *dynamic_info = &device->dynamic_info;
     // If the global GPU usage is not available, try computing it from the processes info
@@ -286,7 +291,11 @@ bool gpuinfo_refresh_processes(struct list_head *devices) {
 
   list_for_each_entry(device, devices, list) {
     device->vendor->refresh_running_processes(device);
-    gpuinfo_populate_process_info(device);
+    // Remote devices ship fully-enriched processes (cmdline/user_name/cpu%/RSS
+    // were resolved on the remote side via /proc); the local /proc lookup
+    // would target wrong PIDs and corrupt their data.
+    if (device->node_label[0] == '\0')
+      gpuinfo_populate_process_info(device);
   }
   gpuinfo_clean_old_cache();
 

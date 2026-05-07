@@ -1,4 +1,18 @@
 find_package(GTest)
+
+# Multi-node aggregation end-to-end smoke test. Doesn't depend on GTest;
+# only requires Python 3 + a working knvtop binary. Skipped if Python isn't
+# present.
+if(BUILD_TESTING)
+  find_program(PYTHON3_EXEC python3)
+  if(PYTHON3_EXEC)
+    add_test(
+      NAME agent_smoke
+      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/agent_smoke.sh $<TARGET_FILE:nvtop>
+    )
+  endif()
+endif()
+
 if (BUILD_TESTING AND GTest_FOUND)
 
   option(THOROUGH_TESTING "Enable extensive testing (takes hours, e.g., use once per release)" OFF)

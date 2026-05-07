@@ -16,7 +16,13 @@ add_executable(nvtop
   time.c
   plot.c
   ini.c
+  cJSON.c
+  agent.c
+  extract_gpuinfo_remote.c
 )
+
+# Multi-node aggregation feature: requires pthreads for the per-remote worker.
+find_package(Threads REQUIRED)
 
 check_c_source_compiles(
   "
@@ -186,7 +192,7 @@ set_property(TARGET nvtop PROPERTY C_STANDARD 11)
 target_compile_definitions(nvtop PRIVATE _GNU_SOURCE)
 
 target_link_libraries(nvtop
-  PRIVATE ncurses m ${CMAKE_DL_LIBS})
+  PRIVATE ncurses m ${CMAKE_DL_LIBS} Threads::Threads)
 
 install(TARGETS nvtop
   RUNTIME DESTINATION bin)

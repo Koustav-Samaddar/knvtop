@@ -28,6 +28,7 @@
 #include <sys/types.h>
 
 #include "list.h"
+#include "nvtop/common.h"
 
 #define STRINGIFY(x) STRINGIFY_HELPER_(x)
 #define STRINGIFY_HELPER_(x) #x
@@ -107,6 +108,11 @@ enum gpuinfo_dynamic_info_valid {
   gpuinfo_power_draw_max_valid,
   gpuinfo_effective_load_rate_valid,
   gpuinfo_multi_instance_mode_valid,
+  // Multi-node aggregation: nanoseconds since the last snapshot was received
+  // from the remote agent. Set only on remote-tagged devices; consumed by
+  // the device header to render a "STALE Ns" banner and by the ring buffer
+  // to push gap markers in the plot history.
+  gpuinfo_remote_age_ns_valid,
   gpuinfo_dynamic_info_count,
 };
 
@@ -133,6 +139,7 @@ struct gpuinfo_dynamic_info {
   unsigned int power_draw;          // Power usage in milliwatts
   unsigned int power_draw_max;      // Max power usage in milliwatts
   bool multi_instance_mode;          // True if the GPU is in multi-instance mode
+  uint64_t remote_age_ns;             // Multi-node: ns since last snapshot received (remote devices only)
   unsigned char valid[(gpuinfo_dynamic_info_count + CHAR_BIT - 1) / CHAR_BIT];
 };
 
@@ -220,6 +227,10 @@ struct gpu_info {
   struct gpu_process *processes;
   unsigned processes_array_size;
   char pdev[PDEV_LEN];
+  // Empty string ⇒ local device. Non-empty ⇒ this device's data comes from a
+  // remote knvtop --agent over SSH. Used as the discriminator for header
+  // prefixes, plot-gap logic, F9 kill-safety, and process-list grouping.
+  char node_label[NODE_LABEL_LEN];
 };
 
 void register_gpu_vendor(struct gpu_vendor *vendor);
