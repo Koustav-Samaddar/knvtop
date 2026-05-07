@@ -694,10 +694,16 @@ static void gpuinfo_nvidia_refresh_dynamic_info(struct gpu_info *_gpu_info) {
     }
   }
 
-  // Handle unified memory GPUs. On UMA platforms such as DGX Spark, NVML does
-  // not expose dedicated framebuffer memory, so use the Linux system memory
-  // counters recommended by NVIDIA for memory reporting.
-  if (has_unified_memory) {
+  // Handle unified memory GPUs. On UMA platforms such as DGX Spark (NVIDIA GB10),
+  // NVML does not expose dedicated framebuffer memory, so use the Linux system
+  // memory counters recommended by NVIDIA for memory reporting.
+  //
+  // The first condition catches the documented signals (total == 0 or
+  // NVML_ERROR_NOT_SUPPORTED). The second is a defensive fallback: if neither
+  // NVML call produced a usable total (e.g. both returned NVML_ERROR_FUNCTION_NOT_FOUND
+  // on a future driver/library mismatch), fall back to system memory rather
+  // than leaving mem usage stuck at 0%.
+  if (has_unified_memory || !GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, total_memory)) {
     set_unified_system_memory_info(dynamic_info);
   }
 
